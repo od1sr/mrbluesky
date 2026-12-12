@@ -15,7 +15,10 @@ use bevy::{
 };
 
 const SKY_SHADER: &str = "shaders/sky.wgsl";
-const DEFAULT_SKY_RADIUS: f32 = 350.0;
+// Keep the sky dome behind the full cloud sheet so it cannot hide distant clouds.
+const DEFAULT_SKY_RADIUS: f32 = 45_000.0;
+const CLOUD_PLANE_SIZE: f32 = 60_000.0;
+const CAMERA_FAR: f32 = 100_000.0;
 const MOUSE_SENSITIVITY: f32 = 0.0025;
 
 fn main() {
@@ -121,6 +124,14 @@ impl Material for SkyMaterial {
         SKY_SHADER.into()
     }
 
+    fn alpha_mode(&self) -> AlphaMode {
+        if self.cloud_params.w > 0.5 {
+            AlphaMode::Blend
+        } else {
+            AlphaMode::Opaque
+        }
+    }
+
     fn specialize(
         _pipeline: &MaterialPipeline,
         descriptor: &mut RenderPipelineDescriptor,
@@ -152,6 +163,10 @@ fn setup(
         params: Vec4::ZERO,
         cloud_params: Vec4::ZERO,
     });
+    let cloud_material = materials.add(SkyMaterial {
+        params: Vec4::ZERO,
+        cloud_params: Vec4::new(0.055, 0.78, 0.13, 1.0),
+    });
 
     commands.spawn((
         Name::new("Procedural sky dome"),
@@ -162,8 +177,26 @@ fn setup(
     ));
 
     commands.spawn((
+        Name::new("World-space cloud layer"),
+        Mesh3d(
+            meshes.add(
+                Plane3d::default()
+                    .mesh()
+                    .size(CLOUD_PLANE_SIZE, CLOUD_PLANE_SIZE),
+            ),
+        ),
+        MeshMaterial3d(cloud_material),
+        CloudLayer,
+        Transform::from_xyz(0.0, 180.0, 0.0),
+    ));
+
+    commands.spawn((
         Name::new("Sky camera"),
         Camera3d::default(),
+        Projection::Perspective(PerspectiveProjection {
+            far: CAMERA_FAR,
+            ..default()
+        }),
         Transform::default(),
         SkyCamera {
             yaw: 0.0,
@@ -217,25 +250,25 @@ fn setup(
             },
             TextColor(Color::WHITE),
         ));
-        spawn_cloud_slider(parent, "CLOUD SCALE", CloudControl::Scale, 19.0, 0.0, 64.0);
+        spawn_cloud_slider(parent, "CLOUD SCALE", CloudControl::Scale, 19.0, 10.0, 32.0);
         spawn_cloud_slider(parent, "COVERAGE", CloudControl::Coverage, 0.78, 0.0, 1.0);
         spawn_cloud_slider(
             parent,
             "EDGE SOFTNESS",
             CloudControl::Edge,
             0.09,
-            0.0,
-            1.0,
+            0.015,
+            0.16,
         );
-        spawn_cloud_slider(parent, "WIND SPEED", CloudControl::Wind, 0.055, 0.0, 1.0);
-        spawn_cloud_slider(parent, "DETAIL", CloudControl::Detail, 0.13, 0.0, 1.00);
+        spawn_cloud_slider(parent, "WIND SPEED", CloudControl::Wind, 0.055, 0.0, 0.16);
+        spawn_cloud_slider(parent, "DETAIL", CloudControl::Detail, 0.13, 0.0, 0.24);
         spawn_cloud_slider(
             parent,
             "SKY RADIUS",
             CloudControl::SkyRadius,
             DEFAULT_SKY_RADIUS,
-            1.0,
-            1000.0,
+            43_000.0,
+            80_000.0,
         );
         spawn_cloud_slider(
             parent,
@@ -318,20 +351,33 @@ fn animate_clouds(
     time: Res<Time>,
     settings: Res<CloudSettings>,
     sky_entity: Single<(&MeshMaterial3d<SkyMaterial>, &mut Transform), With<SkyDome>>,
+    cloud_entity: Single<&MeshMaterial3d<SkyMaterial>, With<CloudLayer>>,
     mut materials: ResMut<Assets<SkyMaterial>>,
 ) {
-    let (material_handle, mut sky_transform) = sky_entity.into_inner();
+    let (sky_material_handle, mut sky_transform) = sky_entity.into_inner();
+    if let Some(mut sky_material) = materials.get_mut(&sky_material_handle.0) {
+        sky_material.params = Vec4::new(
+            time.elapsed_secs(),
+            settings.scale,
+            settings.threshold,
+            settings.edge,
+        );
+    }
     sky_transform.scale = Vec3::splat(settings.sky_radius);
-    if let Some(mut material) = materials.get_mut(&material_handle.0) {
+
+    if let Some(mut material) = materials.get_mut(&cloud_entity.0) {
         material.params = Vec4::new(
             time.elapsed_secs(),
             settings.scale,
             settings.threshold,
             settings.edge,
         );
-        material.cloud_params = Vec4::new(settings.wind, settings.coverage, settings.detail, 0.0);
+        material.cloud_params = Vec4::new(settings.wind, settings.coverage, settings.detail, 1.0);
     }
 }
+
+#[derive(Component)]
+struct CloudLayer;
 
 #[derive(Component)]
 struct SkyDome;

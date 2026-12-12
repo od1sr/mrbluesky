@@ -72,8 +72,27 @@ fn cloud_fbm(point: vec3<f32>) -> f32 {
 
 @fragment
 fn fragment(mesh: SkyVertexOutput) -> @location(0) vec4<f32> {
-    let direction = normalize(mesh.world_position.xyz);
+    // The dome supplies only the sky gradient. Clouds are rendered on a separate
+    // horizontal world-space sheet, so their scale no longer changes with view angle.
+    if cloud.w > 0.5 {
+        let time = sky.params.x;
+        let frequency = sky.params.y * 0.00035;
+        let drift = vec2<f32>(time * cloud.x, -time * cloud.x * 0.564);
+        let point = vec3<f32>(mesh.world_position.xz * frequency + drift, 0.37);
+        let broad_shape = cloud_fbm(point);
+        let fine_detail = value_noise(point * 3.4 + vec3<f32>(5.7, 2.3, 11.8));
+        let density = broad_shape + (fine_detail - 0.5) * cloud.z;
+        let alpha = smoothstep(sky.params.z, sky.params.z + sky.params.w, density) * cloud.y;
 
+        // A broad light-to-shadow ramp gives the cloud tops and undersides more depth.
+        let highlight = smoothstep(sky.params.z + sky.params.w * 0.15, sky.params.z + sky.params.w * 1.6, density);
+        let underside = vec3<f32>(0.48, 0.59, 0.72);
+        let lit_edge = vec3<f32>(1.0, 0.99, 0.97);
+        let color = mix(underside, lit_edge, highlight);
+        return vec4<f32>(color, alpha);
+    }
+
+    let direction = normalize(mesh.world_position.xyz);
     let horizon = vec3<f32>(0.62, 0.79, 0.97);
     let zenith = vec3<f32>(0.055, 0.25, 0.64);
     let deep_sky = vec3<f32>(0.13, 0.29, 0.52);
@@ -82,25 +101,7 @@ fn fragment(mesh: SkyVertexOutput) -> @location(0) vec4<f32> {
     let upper_sky = mix(horizon, zenith, smoothstep(-0.02, 0.86, direction.y));
     let sky_mix = smoothstep(-0.08, 0.10, direction.y);
     var sky_color = mix(lower_sky, upper_sky, sky_mix);
-
     let warm_horizon = exp(-abs(direction.y) * 11.0);
     sky_color += vec3<f32>(0.10, 0.075, 0.035) * warm_horizon;
-
-    let time = sky.params.x;
-    let wind_speed = cloud.x;
-    let wind = vec3<f32>(time * wind_speed, time * wind_speed * 0.327, -time * wind_speed * 0.564);
-    let cloud_point = direction * sky.params.y + wind;
-    let large_clouds = cloud_fbm(cloud_point);
-    let fine_detail = value_noise(cloud_point * 3.4 + vec3<f32>(5.7, 2.3, 11.8));
-    let detailed_clouds = large_clouds + (fine_detail - 0.5) * cloud.z;
-    let cloud_band = cloud.y + (1.0 - cloud.y) * smoothstep(-0.55, 0.85, direction.y);
-    let cloud_coverage = smoothstep(sky.params.z, sky.params.z + sky.params.w, detailed_clouds) * cloud_band;
-
-    let cloud_highlight = smoothstep(sky.params.z + sky.params.w * 0.22, sky.params.z + sky.params.w * 1.8, detailed_clouds);
-    let cloud_shadow = vec3<f32>(0.62, 0.72, 0.82);
-    let cloud_sunlit = vec3<f32>(1.0, 0.99, 0.96);
-    let cloud_color = mix(cloud_shadow, cloud_sunlit, cloud_highlight);
-    let final_color = mix(sky_color, cloud_color, cloud_coverage);
-
-    return vec4<f32>(final_color, 1.0);
+    return vec4<f32>(sky_color, 1.0);
 }
