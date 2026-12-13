@@ -1,5 +1,6 @@
 use bevy::{
     asset::RenderAssetUsages,
+    core_pipeline::{schedule::Core3d, Core3dSystems, FullscreenShader},
     image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
     material::specialize::SpecializedMeshPipelineError,
     mesh::MeshVertexBufferLayoutRef,
@@ -7,7 +8,22 @@ use bevy::{
     prelude::*,
     reflect::TypePath,
     render::render_resource::{
-        AsBindGroup, Extent3d, RenderPipelineDescriptor, TextureDimension, TextureFormat,
+        AsBindGroup, BindGroup, BindGroupEntries, BindGroupLayoutDescriptor,
+        BindGroupLayoutEntries, CachedRenderPipelineId, ColorTargetState, ColorWrites,
+        Extent3d, FragmentState, Operations, PipelineCache, RenderPassColorAttachment,
+        RenderPassDescriptor, RenderPipelineDescriptor, Sampler, SamplerBindingType,
+        SamplerDescriptor, ShaderStages, ShaderType, TextureDimension, TextureFormat,
+        TextureSampleType, TextureViewId,
+    },
+    render::{
+        extract_component::{
+            ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin,
+            UniformComponentPlugin,
+        },
+        render_resource::binding_types::{sampler, texture_2d, uniform_buffer},
+        renderer::{RenderContext, RenderDevice, ViewQuery},
+        view::ViewTarget,
+        RenderApp, RenderStartup,
     },
     shader::ShaderRef,
     text::FontSize,
@@ -19,10 +35,153 @@ use bevy::{
 };
 
 const SKY_SHADER: &str = "shaders/sky.wgsl";
+const GOD_RAYS_SHADER: &str = "shaders/god_rays.wgsl";
 // The sky dome is centered on the camera and also bounds the cloud ray march.
 const DEFAULT_SKY_RADIUS: f32 = 941_485.0;
 const CAMERA_FAR: f32 = 1_400_000.0;
 const MOUSE_SENSITIVITY: f32 = 0.0025;
+
+#[derive(Component, Clone, Copy, ExtractComponent, ShaderType)]
+struct GodRaysSettings {
+    sun_uv: Vec2,
+    intensity: f32,
+    _padding: f32,
+}
+
+struct GodRaysPlugin;
+
+impl Plugin for GodRaysPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins((
+            ExtractComponentPlugin::<GodRaysSettings>::default(),
+            UniformComponentPlugin::<GodRaysSettings>::default(),
+        ));
+
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        render_app.add_systems(RenderStartup, init_god_rays_pipeline);
+        render_app.add_systems(
+            Core3d,
+            god_rays_post_process.in_set(Core3dSystems::PostProcess),
+        );
+    }
+}
+
+#[derive(Resource)]
+struct GodRaysPipeline {
+    layout: BindGroupLayoutDescriptor,
+    sampler: Sampler,
+    pipeline_id: CachedRenderPipelineId,
+}
+
+#[derive(Default)]
+struct GodRaysBindGroupCache(Option<(TextureViewId, BindGroup)>);
+
+fn init_god_rays_pipeline(
+    mut commands: Commands,
+    render_device: Res<RenderDevice>,
+    asset_server: Res<AssetServer>,
+    fullscreen_shader: Res<FullscreenShader>,
+    pipeline_cache: Res<PipelineCache>,
+) {
+    let layout = BindGroupLayoutDescriptor::new(
+        "god_rays_bind_group_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                texture_2d(TextureSampleType::Float { filterable: true }),
+                sampler(SamplerBindingType::Filtering),
+                uniform_buffer::<GodRaysSettings>(true),
+            ),
+        ),
+    );
+    let sampler = render_device.create_sampler(&SamplerDescriptor::default());
+    let shader = asset_server.load(GOD_RAYS_SHADER);
+    let pipeline_id = pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
+        label: Some("god_rays_pipeline".into()),
+        layout: vec![layout.clone()],
+        vertex: fullscreen_shader.to_vertex_state(),
+        fragment: Some(FragmentState {
+            shader,
+            targets: vec![Some(ColorTargetState {
+                format: TextureFormat::Rgba8UnormSrgb,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })],
+            ..default()
+        }),
+        ..default()
+    });
+    commands.insert_resource(GodRaysPipeline {
+        layout,
+        sampler,
+        pipeline_id,
+    });
+}
+
+fn god_rays_post_process(
+    view: ViewQuery<(
+        &ViewTarget,
+        &GodRaysSettings,
+        &DynamicUniformIndex<GodRaysSettings>,
+    )>,
+    post_process_pipeline: Option<Res<GodRaysPipeline>>,
+    pipeline_cache: Res<PipelineCache>,
+    settings_uniforms: Res<ComponentUniforms<GodRaysSettings>>,
+    mut cache: Local<GodRaysBindGroupCache>,
+    mut ctx: RenderContext,
+) {
+    let Some(post_process_pipeline) = post_process_pipeline else {
+        return;
+    };
+    let (view_target, settings, settings_index) = view.into_inner();
+    if settings.intensity <= 0.0001 {
+        return;
+    }
+    let Some(pipeline) = pipeline_cache.get_render_pipeline(post_process_pipeline.pipeline_id)
+    else {
+        return;
+    };
+    let Some(settings_binding) = settings_uniforms.uniforms().binding() else {
+        return;
+    };
+    let post_process = view_target.post_process_write();
+    let bind_group = match &mut cache.0 {
+        Some((texture_id, bind_group)) if post_process.source.id() == *texture_id => bind_group,
+        cached => {
+            let bind_group = ctx.render_device().create_bind_group(
+                "god_rays_bind_group",
+                &pipeline_cache.get_bind_group_layout(&post_process_pipeline.layout),
+                &BindGroupEntries::sequential((
+                    post_process.source,
+                    &post_process_pipeline.sampler,
+                    settings_binding.clone(),
+                )),
+            );
+            let (_, bind_group) = cached.insert((post_process.source.id(), bind_group));
+            bind_group
+        }
+    };
+    let mut render_pass = ctx
+        .command_encoder()
+        .begin_render_pass(&RenderPassDescriptor {
+            label: Some("god_rays_post_process"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: post_process.destination,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations::default(),
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    render_pass.set_pipeline(pipeline);
+    render_pass.set_bind_group(0, bind_group, &[settings_index.index()]);
+    render_pass.draw(0..3, 0..1);
+}
 
 fn sun_direction_from_elevation(elevation_degrees: f32) -> Vec3 {
     let elevation = elevation_degrees.to_radians();
@@ -48,21 +207,25 @@ fn main() {
                     ..default()
                 }),
             MaterialPlugin::<SkyMaterial>::default(),
+            GodRaysPlugin,
         ))
         .insert_resource(ClearColor(Color::srgb(0.34, 0.58, 0.86)))
         .init_resource::<CloudSettings>()
+        .init_resource::<PauseState>()
         .add_observer(slider_self_update)
         .add_observer(apply_cloud_slider)
         .add_systems(Startup, setup)
         .add_systems(
             Update,
             (
+                toggle_game_pause,
                 control_camera,
                 toggle_weather_map_preview,
                 animate_clouds,
                 update_fps_counter,
                 update_slider_thumbs,
                 update_cloud_labels,
+                update_god_ray_settings,
             )
                 .chain(),
         )
@@ -114,6 +277,8 @@ struct CloudSettings {
     phase_g: f32,
     ambient: f32,
     fog: f32,
+    cirrus_density: f32,
+    view_samples: f32,
     multi_samples: f32,
 }
 
@@ -136,7 +301,9 @@ impl Default for CloudSettings {
             phase_g: 0.92,
             ambient: 1.0,
             fog: 7.85,
-            multi_samples: 4.22,
+            cirrus_density: 5.0,
+            view_samples: 128.0,
+            multi_samples: 3.0,
         }
     }
 }
@@ -159,6 +326,8 @@ enum CloudControl {
     PhaseG,
     Ambient,
     Fog,
+    CirrusDensity,
+    ViewSamples,
     MultiSamples,
 }
 
@@ -190,6 +359,8 @@ fn apply_cloud_slider(
         CloudControl::PhaseG => settings.phase_g = change.value,
         CloudControl::Ambient => settings.ambient = change.value,
         CloudControl::Fog => settings.fog = change.value,
+        CloudControl::CirrusDensity => settings.cirrus_density = change.value,
+        CloudControl::ViewSamples => settings.view_samples = change.value,
         CloudControl::MultiSamples => settings.multi_samples = change.value,
     }
 }
@@ -222,180 +393,14 @@ struct FpsCounter;
 
 const CLOUD_NOISE_SIZE: u32 = 128;
 const HIGH_NOISE_SIZE: u32 = 32;
-const WEATHER_MAP_SIZE: u32 = 256;
-
-fn noise_hash(x: i32, y: i32, z: i32, period: i32, seed: u32) -> f32 {
-    let wrap = |value: i32| value.rem_euclid(period) as u32;
-    let mut hash = wrap(x).wrapping_mul(0x8da6_b343)
-        ^ wrap(y).wrapping_mul(0xd816_3841)
-        ^ wrap(z).wrapping_mul(0xcb1a_b31f)
-        ^ seed;
-    hash ^= hash >> 16;
-    hash = hash.wrapping_mul(0x7feb_352d);
-    hash ^= hash >> 15;
-    hash = hash.wrapping_mul(0x846c_a68b);
-    hash ^= hash >> 16;
-    (hash >> 8) as f32 / 16_777_215.0
-}
-
-fn periodic_value_noise_seed(point: Vec3, period: i32, seed: u32) -> f32 {
-    let cell = point.floor().as_ivec3();
-    let local = point.fract();
-    let blend = local * local * (Vec3::splat(3.0) - 2.0 * local);
-    let sample = |x, y, z| noise_hash(cell.x + x, cell.y + y, cell.z + z, period, seed);
-    let x00 = sample(0, 0, 0) * (1.0 - blend.x) + sample(1, 0, 0) * blend.x;
-    let x10 = sample(0, 1, 0) * (1.0 - blend.x) + sample(1, 1, 0) * blend.x;
-    let x01 = sample(0, 0, 1) * (1.0 - blend.x) + sample(1, 0, 1) * blend.x;
-    let x11 = sample(0, 1, 1) * (1.0 - blend.x) + sample(1, 1, 1) * blend.x;
-    let lower = x00 * (1.0 - blend.y) + x10 * blend.y;
-    let upper = x01 * (1.0 - blend.y) + x11 * blend.y;
-    lower * (1.0 - blend.z) + upper * blend.z
-}
-
-fn periodic_value_noise(point: Vec3, period: i32) -> f32 {
-    periodic_value_noise_seed(point, period, 0x1234_5678)
-}
-
-fn smoothstep_range(value: f32, edge0: f32, edge1: f32) -> f32 {
-    let t = ((value - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-fn periodic_worley_noise(point: Vec3, period: i32) -> f32 {
-    let cell = point.floor().as_ivec3();
-    let local = point.fract();
-    let mut nearest_squared = 4.0_f32;
-
-    for z in -1..=1 {
-        for y in -1..=1 {
-            for x in -1..=1 {
-                let cx = cell.x + x;
-                let cy = cell.y + y;
-                let cz = cell.z + z;
-                let feature = Vec3::new(
-                    noise_hash(cx, cy, cz, period, 0xa53c_9e13),
-                    noise_hash(cx, cy, cz, period, 0x65d2_0f4b),
-                    noise_hash(cx, cy, cz, period, 0xc2b2_ae35),
-                );
-                let delta = Vec3::new(x as f32, y as f32, z as f32) + feature - local;
-                nearest_squared = nearest_squared.min(delta.length_squared());
-            }
-        }
-    }
-
-    (1.0 - nearest_squared.sqrt() / 1.5).clamp(0.0, 1.0)
-}
-
-fn periodic_worley_distance_2d(point: Vec2, period: i32, seed: u32) -> f32 {
-    let cell = point.floor().as_ivec2();
-    let local = point.fract();
-    let mut nearest_squared = 4.0_f32;
-
-    for y in -1..=1 {
-        for x in -1..=1 {
-            let cx = cell.x + x;
-            let cy = cell.y + y;
-            let feature = Vec2::new(
-                noise_hash(cx, cy, 0, period, seed),
-                noise_hash(cx, cy, 0, period, seed ^ 0x9e37_79b9),
-            );
-            let delta = Vec2::new(x as f32, y as f32) + feature - local;
-            nearest_squared = nearest_squared.min(delta.length_squared());
-        }
-    }
-
-    nearest_squared.sqrt()
-}
-
 fn generate_cloud_noise_volume() -> Image {
-    let size = CLOUD_NOISE_SIZE as usize;
-    let mut data = Vec::with_capacity(size * size * size * 4);
-
-    for z in 0..size {
-        for y in 0..size {
-            for x in 0..size {
-                let uvw = Vec3::new(x as f32, y as f32, z as f32) / CLOUD_NOISE_SIZE as f32;
-                let perlin = periodic_value_noise(uvw * 4.0, 4) * 0.625
-                    + periodic_value_noise(uvw * 8.0, 8) * 0.25
-                    + periodic_value_noise(uvw * 16.0, 16) * 0.125;
-                let worley_high = periodic_worley_noise(uvw * 16.0, 16);
-                let worley_mid = periodic_worley_noise(uvw * 8.0, 8);
-                let worley_low = periodic_worley_noise(uvw * 4.0, 4);
-                let worley_fbm = worley_high * 0.625 + worley_mid * 0.25 + worley_low * 0.125;
-                let perlin_worley = ((perlin - worley_fbm + 1.0) / (2.0 - worley_fbm))
-                    .clamp(0.0, 1.0);
-                data.extend([
-                    (perlin_worley * 255.0) as u8,
-                    (worley_high * 255.0) as u8,
-                    (worley_mid * 255.0) as u8,
-                    (worley_low * 255.0) as u8,
-                ]);
-            }
-        }
-    }
-
+    let data = include_bytes!("../assets/textures/LowFrequency3DTexture.rgba").to_vec();
     make_tiled_noise_image(data, CLOUD_NOISE_SIZE, CLOUD_NOISE_SIZE, CLOUD_NOISE_SIZE, TextureDimension::D3)
 }
 
 fn generate_high_noise_volume() -> Image {
-    let size = HIGH_NOISE_SIZE as usize;
-    let mut data = Vec::with_capacity(size * size * size * 4);
-    for z in 0..size {
-        for y in 0..size {
-            for x in 0..size {
-                let uvw = Vec3::new(x as f32, y as f32, z as f32) / HIGH_NOISE_SIZE as f32;
-                let worley_high = periodic_worley_noise(uvw * 16.0, 16);
-                let worley_mid = periodic_worley_noise(uvw * 8.0, 8);
-                let worley_low = periodic_worley_noise(uvw * 4.0, 4);
-                let worley_fbm = worley_high * 0.625 + worley_mid * 0.25 + worley_low * 0.125;
-                data.extend([
-                    (worley_fbm * 255.0) as u8,
-                    (periodic_worley_noise(uvw * 8.0, 8) * 255.0) as u8,
-                    (periodic_worley_noise(uvw * 4.0, 4) * 255.0) as u8,
-                    0,
-                ]);
-            }
-        }
-    }
+    let data = include_bytes!("../assets/textures/HighFrequency3DTexture.rgba").to_vec();
     make_tiled_noise_image(data, HIGH_NOISE_SIZE, HIGH_NOISE_SIZE, HIGH_NOISE_SIZE, TextureDimension::D3)
-}
-
-fn generate_weather_map() -> Image {
-    let size = WEATHER_MAP_SIZE as usize;
-    let mut data = Vec::with_capacity(size * size * 4);
-    for y in 0..size {
-        for x in 0..size {
-            let uv = Vec3::new(x as f32, y as f32, 0.0) / WEATHER_MAP_SIZE as f32;
-            let warp_x = periodic_value_noise_seed(uv * 3.0, 3, 0x81a2_8c31) - 0.5;
-            let warp_y = periodic_value_noise_seed(
-                uv * 3.0 + Vec3::new(11.0, 29.0, 0.0),
-                3,
-                0x3f84_d5b5,
-            ) - 0.5;
-            let warped_uv = uv + Vec3::new(warp_x * 0.16, warp_y * 0.16, 0.0);
-            let high_uv = warped_uv + Vec3::new(17.0, 41.0, 0.0);
-            let warped_map_uv = Vec2::new(warped_uv.x, warped_uv.y);
-            // Use more, smaller weather formations across the same world-sized
-            // map so the sky contains several cloud banks instead of a few vast sheets.
-            let low_distance = periodic_worley_distance_2d(warped_map_uv * 48.0, 48, 0x2c1b_3c6d);
-            let high_distance = periodic_worley_distance_2d(warped_map_uv * 72.0, 72, 0xbb67_ae85);
-            let low_coverage = 1.0 - smoothstep_range(low_distance, 0.22, 0.52);
-            let high_coverage = 1.0 - smoothstep_range(high_distance, 0.18, 0.44);
-            // Broad low-frequency field drives both local cloud base and top,
-            // giving cloud clusters different vertical profiles.
-            let height = 0.35
-                + periodic_value_noise_seed(warped_uv * 12.0, 12, 0x9b05_688c) * 0.60;
-            let density = 0.65
-                + periodic_value_noise_seed(high_uv * 48.0, 48, 0x1f83_d9ab) * 0.35;
-            data.extend([
-                (low_coverage * 255.0) as u8,
-                (high_coverage * 255.0) as u8,
-                (height * 255.0) as u8,
-                (density * 255.0) as u8,
-            ]);
-        }
-    }
-    make_tiled_noise_image(data, WEATHER_MAP_SIZE, WEATHER_MAP_SIZE, 1, TextureDimension::D2)
 }
 
 fn make_tiled_noise_image(
@@ -504,15 +509,7 @@ fn setup(
 ) {
     let noise_volume = images.add(generate_cloud_noise_volume());
     let high_noise_volume = images.add(generate_high_noise_volume());
-    let weather_map_image = generate_weather_map();
-    let mut weather_preview = weather_map_image.clone();
-    if let Some(pixels) = weather_preview.data.as_mut() {
-        for pixel in pixels.chunks_exact_mut(4) {
-            pixel[3] = 255;
-        }
-    }
-    let weather_map = images.add(weather_map_image);
-    let weather_map_preview = images.add(weather_preview);
+    let weather_map: Handle<Image> = asset_server.load("textures/weathermap.png");
     let sky_material = materials.add(SkyMaterial {
         params: Vec4::new(0.0, 21.42, 0.40, 0.80),
         cloud_params: Vec4::new(0.75, 0.90, 0.24, 8.71),
@@ -522,7 +519,7 @@ fn setup(
         high_noise_volume,
         weather_map: weather_map.clone(),
         cloud_optics: Vec4::new(7.04, 4.19, 0.92, 0.85),
-        cloud_sampling: Vec4::new(0.0, 0.0, 4.22, 0.0),
+        cloud_sampling: Vec4::new(128.0, 0.0, 3.0, 0.0),
         atmosphere: Vec4::new(2.33, 0.95, 7.85, 0.0),
     });
 
@@ -536,14 +533,14 @@ fn setup(
             height: px(256),
             ..default()
         },
-        ImageNode::new(weather_map_preview),
+        ImageNode::new(weather_map.clone()),
         Visibility::Hidden,
         WeatherMapPreview,
     ));
 
     commands.spawn((
         Name::new("Procedural sky and volumetric clouds"),
-        Mesh3d(meshes.add(Sphere::new(1.0).mesh().uv(128, 64))),
+        Mesh3d(meshes.add(Sphere::new(1.0).mesh().uv(256, 128))),
         MeshMaterial3d(sky_material),
         SkyDome,
         Transform::from_scale(Vec3::splat(DEFAULT_SKY_RADIUS)),
@@ -568,10 +565,15 @@ fn setup(
             far: CAMERA_FAR,
             ..default()
         }),
-        Transform::default(),
+        Transform::from_xyz(0.0, -100.0, 0.0),
         SkyCamera {
             yaw: 0.0,
             pitch: 0.0,
+        },
+        GodRaysSettings {
+            sun_uv: Vec2::splat(-1.0),
+            intensity: 0.22,
+            _padding: 0.0,
         },
     ));
 
@@ -593,8 +595,26 @@ fn setup(
     ));
 
     commands.spawn((
+        Name::new("Paused overlay"),
+        Text::new("PAUSED\nPress P to resume"),
+        TextFont {
+            font_size: FontSize::Px(36.0),
+            ..default()
+        },
+        TextColor(Color::WHITE),
+        Node {
+            position_type: PositionType::Absolute,
+            left: percent(50),
+            top: percent(50),
+            ..default()
+        },
+        Visibility::Hidden,
+        PauseOverlay,
+    ));
+
+    commands.spawn((
         WorldAssetRoot(asset_server.load(GltfAssetLabel::Scene(0).from_asset("models/hills.glb"))),
-        Transform::from_xyz(0.0, -15.0, 0.0),
+        Transform::from_xyz(0.0, -115.0, 0.0),
     ));
 
     let panel = commands
@@ -652,6 +672,7 @@ fn setup(
             1.0,
         );
         spawn_cloud_slider(parent, "CLOUD DENSITY", CloudControl::Density, 8.71, 0.2, 100.0);
+        spawn_cloud_slider(parent, "CIRRUS DENSITY", CloudControl::CirrusDensity, 5.0, 0.0, 100.0);
         spawn_cloud_slider(parent, "SUN HEIGHT °", CloudControl::SunHeight, -3.08, -90.0, 90.0);
         spawn_cloud_slider(parent, "SUN INTENSITY", CloudControl::SunIntensity, 20.67, 4.0, 40.0);
         spawn_cloud_slider(parent, "SKY INTENSITY", CloudControl::SkyIntensity, 2.33, 1.0, 4.0);
@@ -660,7 +681,8 @@ fn setup(
         spawn_cloud_slider(parent, "PHASE G", CloudControl::PhaseG, 0.92, 0.8, 0.95);
         spawn_cloud_slider(parent, "SKY AMBIENT", CloudControl::Ambient, 1.0, 0.0, 1.0);
         spawn_cloud_slider(parent, "HORIZON FOG", CloudControl::Fog, 7.85, 0.0, 10.0);
-        spawn_cloud_slider(parent, "MULTI SCATTER", CloudControl::MultiSamples, 4.22, 0.0, 7.0);
+        spawn_cloud_slider(parent, "VIEW SAMPLES", CloudControl::ViewSamples, 128.0, 0.0, 512.0);
+        spawn_cloud_slider(parent, "MULTI SCATTER", CloudControl::MultiSamples, 3.0, 0.0, 3.0);
     });
 }
 
@@ -732,6 +754,7 @@ fn spawn_cloud_slider(
 
 fn animate_clouds(
     time: Res<Time>,
+    pause: Res<PauseState>,
     settings: Res<CloudSettings>,
     sky_entity: Single<
         (&MeshMaterial3d<SkyMaterial>, &mut Transform),
@@ -743,7 +766,11 @@ fn animate_clouds(
         (With<SunLight>, Without<SkyDome>, Without<SkyCamera>),
     >,
     mut materials: ResMut<Assets<SkyMaterial>>,
+    mut elapsed: Local<f32>,
 ) {
+    if !pause.paused {
+        *elapsed += time.delta_secs();
+    }
     let (sky_material_handle, mut sky_transform) = sky_entity.into_inner();
     let (mut sun_light, mut sun_transform) = sun.into_inner();
     let sun_direction = sun_direction_from_elevation(settings.sun_height);
@@ -753,7 +780,7 @@ fn animate_clouds(
     sky_transform.translation = camera_position;
     if let Some(mut sky_material) = materials.get_mut(&sky_material_handle.0) {
         sky_material.params = Vec4::new(
-            time.elapsed_secs(),
+            *elapsed,
             settings.scale,
             settings.threshold,
             settings.edge,
@@ -769,14 +796,37 @@ fn animate_clouds(
             settings.ambient,
         );
         sky_material.cloud_sampling = Vec4::new(
-            128.0,
+            settings.view_samples.round(),
             4.0,
             settings.multi_samples.round(),
-            0.0,
+            settings.cirrus_density,
         );
         sky_material.atmosphere = Vec4::new(settings.sky_intensity, 0.95, settings.fog, 20.0);
     }
     sky_transform.scale = Vec3::splat(settings.sky_radius);
+}
+
+fn update_god_ray_settings(
+    settings: Res<CloudSettings>,
+    camera: Single<(&Camera, &GlobalTransform, &mut GodRaysSettings), With<SkyCamera>>,
+) {
+    let (camera, camera_transform, mut god_rays) = camera.into_inner();
+    let sun_direction = sun_direction_from_elevation(settings.sun_height);
+    let sun_position = camera_transform.translation() + sun_direction * 100_000.0;
+    let Some(viewport_size) = camera.logical_viewport_size() else {
+        god_rays.intensity = 0.0;
+        return;
+    };
+    match camera.world_to_viewport(camera_transform, sun_position) {
+        Ok(position) => {
+            god_rays.sun_uv = position / viewport_size;
+            god_rays.intensity = 0.22;
+        }
+        Err(_) => {
+            god_rays.sun_uv = Vec2::splat(-1.0);
+            god_rays.intensity = 0.0;
+        }
+    }
 }
 
 #[derive(Component)]
@@ -787,6 +837,29 @@ struct SunLight;
 
 #[derive(Component)]
 struct WeatherMapPreview;
+
+#[derive(Resource, Default)]
+struct PauseState {
+    paused: bool,
+}
+
+#[derive(Component)]
+struct PauseOverlay;
+
+fn toggle_game_pause(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut pause: ResMut<PauseState>,
+    mut overlay: Single<&mut Visibility, With<PauseOverlay>>,
+) {
+    if keys.just_pressed(KeyCode::KeyP) {
+        pause.paused = !pause.paused;
+        **overlay = if pause.paused {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+}
 
 fn toggle_weather_map_preview(
     keys: Res<ButtonInput<KeyCode>>,
@@ -845,18 +918,29 @@ fn update_cloud_labels(
             CloudControl::PhaseG => settings.phase_g,
             CloudControl::Ambient => settings.ambient,
             CloudControl::Fog => settings.fog,
+            CloudControl::CirrusDensity => settings.cirrus_density,
+            CloudControl::ViewSamples => settings.view_samples,
             CloudControl::MultiSamples => settings.multi_samples,
         };
         text.0 = format!("{value:.2}");
     }
 }
 
-fn update_fps_counter(time: Res<Time>, mut fps_text: Single<&mut Text, With<FpsCounter>>) {
+fn update_fps_counter(
+    time: Res<Time>,
+    mut fps_text: Single<&mut Text, With<FpsCounter>>,
+    camera: Single<&Transform, With<SkyCamera>>,
+) {
     let fps = 1.0 / time.delta().as_secs_f32();
-    **fps_text = Text::new(format!("FPS: {:.0}", fps));
+    let position = camera.translation;
+    **fps_text = Text::new(format!(
+        "FPS: {:.0}\nPOS: {:.1}, {:.1}, {:.1}",
+        fps, position.x, position.y, position.z
+    ));
 }
 
 fn control_camera(
+    pause: Res<PauseState>,
     time: Res<Time>,
     mouse_motion: Res<bevy::input::mouse::AccumulatedMouseMotion>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
@@ -867,6 +951,10 @@ fn control_camera(
     if keys.just_pressed(KeyCode::Escape) {
         cursor_options.grab_mode = CursorGrabMode::None;
         cursor_options.visible = true;
+    }
+
+    if pause.paused {
+        return;
     }
 
     if mouse_buttons.just_pressed(MouseButton::Right) {

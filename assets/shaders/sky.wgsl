@@ -19,17 +19,19 @@ struct SkyMaterial {
 @group(3) @binding(8) var weather_map: texture_2d<f32>;
 @group(3) @binding(9) var weather_sampler: sampler;
 @group(3) @binding(10) var<uniform> cloud_optics: vec4<f32>;   // extinction, scattering, g, ambient
-@group(3) @binding(11) var<uniform> cloud_sampling: vec4<f32>; // reserved, reserved, multi order, reserved
+@group(3) @binding(11) var<uniform> cloud_sampling: vec4<f32>; // view samples, reserved, multi order, cirrus density
 @group(3) @binding(12) var<uniform> atmosphere: vec4<f32>;     // sky intensity, sky g, fog, unused
 
 const PI: f32 = 3.14159265359;
 const EARTH_RADIUS_KM: f32 = 6400.0;
+const WORLD_VERTICAL_OFFSET_KM: f32 = 0.1;
 const ATMOSPHERE_RADIUS_KM: f32 = 6500.0;
 const CLOUD_MIN_RADIUS_KM: f32 = 6408.0;
-const CLOUD_MAX_RADIUS_KM: f32 = 6463.0;
+const CLOUD_MAX_RADIUS_KM: f32 = 6476.0;
+const CIRRUS_BASE_RADIUS_KM: f32 = 6465.0;
+const CIRRUS_TOP_RADIUS_KM: f32 = 6469.0;
 const CLOUD_BASE_HEIGHT_KM: f32 = 15.0;
 const CLOUD_REFERENCE_DEPTH_KM: f32 = 20.0;
-const CLOUD_STEP_KM: f32 = 20.0 / 64.0;
 const SKY_VIEW_STEPS: i32 = 16;
 const SKY_SUN_STEPS: i32 = 2;
 const CLOUD_MAX_VIEW_STEPS: i32 = 512;
@@ -63,10 +65,74 @@ fn ray_sphere_near(origin: vec3<f32>, direction: vec3<f32>, radius: f32) -> f32 
     return -b - sqrt(discriminant);
 }
 
+fn cirrus_density(position_km: vec3<f32>, time: f32, footprint_km: f32) -> f32 {
+    let height = (length(position_km) - CIRRUS_BASE_RADIUS_KM)
+        / (CIRRUS_TOP_RADIUS_KM - CIRRUS_BASE_RADIUS_KM);
+    if height <= 0.0 || height >= 1.0 {
+        return 0.0;
+    }
+
+    let wind_offset = vec3<f32>(time * cloud.x * 0.12, 0.0, time * cloud.x * 0.08);
+    let advected = position_km + wind_offset;
+    // Sample a slowly varying orientation and two incommensurate noise scales.
+    // This is much cheaper than the previous multi-octave sine hash.
+    let orientation_noise = textureSampleLevel(
+        high_noise,
+        high_noise_sampler,
+        advected / vec3<f32>(110.0, 24.0, 75.0),
+        3.0,
+    ).r;
+    let orientation_jitter = textureSampleLevel(
+        low_noise,
+        low_noise_sampler,
+        advected / vec3<f32>(190.0, 36.0, 130.0) + vec3<f32>(0.37, 0.11, 0.63),
+        2.0,
+    ).g;
+    let orientation = mix(orientation_noise, orientation_jitter, 0.5);
+    let angle = (orientation - 0.5) * 3.14159265;
+    let direction = vec2<f32>(cos(angle), sin(angle));
+    let across = vec2<f32>(-direction.y, direction.x);
+    var broad = vec2<f32>(dot(advected.xz, direction), dot(advected.xz, across))
+        / vec2<f32>(240.0, 45.0);
+    let placement_warp = textureSampleLevel(
+        high_noise,
+        high_noise_sampler,
+        advected / vec3<f32>(43.0, 17.0, 31.0) + vec3<f32>(0.23, 0.71, 0.41),
+        2.0,
+    ).rg - vec2<f32>(0.5);
+    broad += placement_warp * 1.8;
+    let large_noise = textureSampleLevel(
+        low_noise,
+        low_noise_sampler,
+        vec3<f32>(broad.x, height * 0.03, broad.y),
+        clamp(log2(max(footprint_km / 0.8, 1.0)), 0.0, 7.0),
+    ).r;
+    let detail_noise = textureSampleLevel(
+        high_noise,
+        high_noise_sampler,
+        vec3<f32>(broad.x * 2.7 + 0.37, height * 0.08, broad.y * 2.3 + 0.61),
+        clamp(log2(max(footprint_km / 0.4, 1.0)), 0.0, 5.0),
+    ).g;
+    let noise = large_noise * 0.78 + detail_noise * 0.22;
+    let footprint_softening = clamp(footprint_km / 8.0, 0.0, 0.07);
+    // Threshold noise peaks rather than isolines: this keeps wisps broken
+    // into sparse elongated patches instead of continuous parallel streaks.
+    let wisps = smoothstep(0.78 - footprint_softening, 0.92 + footprint_softening, noise);
+    let vertical_profile = smoothstep(0.0, 0.10, height)
+        * (1.0 - smoothstep(0.38, 0.52, height));
+    return wisps * vertical_profile * 0.0007 * clamp(cloud_sampling.w, 0.0, 100.0);
+}
+
 fn cloud_density(position_km: vec3<f32>, time: f32, footprint_km: f32) -> f32 {
+    let cirrus = cirrus_density(position_km, time, footprint_km);
+    if cloud.y <= 0.001 {
+        return cirrus;
+    }
     let wind_offset = vec3<f32>(time * cloud.x, 0.0, time * cloud.x);
     let advected = position_km + wind_offset;
-    let weather_uv = advected.xz / 4096.0 + vec2<f32>(0.2, 0.1);
+    // Align the downloaded weather map's populated cloud-height region with
+    // the initial camera area; the old offset sampled a near-zero height field.
+    let weather_uv = fract(advected.xz / 4096.0 + vec2<f32>(0.2, 0.21));
     let weather = textureSampleLevel(
         weather_map,
         weather_sampler,
@@ -95,13 +161,13 @@ fn cloud_density(position_km: vec3<f32>, time: f32, footprint_km: f32) -> f32 {
     let local_depth = 26.0 + weather.b * 20.0;
     var height = (length(position_km) - local_base) / local_depth;
     if height < -0.15 || height > 1.0 {
-        return 0.0;
+        return cirrus;
     }
     // Keep cloud bases relatively level and put most of the 3D deformation
     // into the upper half, where it builds rounded tops without hanging lobes.
     height += (low.a - 0.5) * 0.24 * smoothstep(0.30, 0.60, height);
     if height <= 0.0 || height >= 1.0 {
-        return 0.0;
+        return cirrus;
     }
 
     let shape_bottom = clamp(remap(height, 0.0, 0.07, 0.0, 1.0), 0.0, 1.0);
@@ -132,7 +198,7 @@ fn cloud_density(position_km: vec3<f32>, time: f32, footprint_km: f32) -> f32 {
     // Blend a broad smooth edge into the coverage mask to keep extreme slider
     // values from producing binary, aliased cloud boundaries.
     let cloud_body = mix(raw_density, smoothstep(0.0, 1.0, raw_density), clamp(sky.params.w, 0.0, 1.0));
-    return cloud_body * density_profile;
+    return cloud_body * density_profile + cirrus;
 }
 
 fn cloud_direct_density(
@@ -272,9 +338,18 @@ fn cloud_ray(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32, pixel: 
     }
 
     let path_length = exit - entry;
-    // Keep the article's fine step for ordinary rays, with enough samples to
-    // cover long cloud chords without producing giant gaps or vertical spikes.
-    let step_length = max(CLOUD_STEP_KM, path_length / f32(CLOUD_MAX_VIEW_STEPS));
+    let requested_samples = i32(cloud_sampling.x + 0.5);
+    if requested_samples <= 0 {
+        return vec4<f32>(0.0);
+    }
+    let distance_samples = i32(ceil(path_length / 2.0));
+    let sample_count = clamp(max(requested_samples, distance_samples), 0, CLOUD_MAX_VIEW_STEPS);
+    if sample_count == 0 {
+        return vec4<f32>(0.0);
+    }
+    // Keep the article's fine step for ordinary rays while ensuring the
+    // selected sample count always covers the complete cloud chord.
+    let step_length = path_length / f32(sample_count);
     let jitter = fract(52.9829189 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
     var distance = entry + jitter * step_length;
     var transmittance = 1.0;
@@ -287,11 +362,11 @@ fn cloud_ray(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32, pixel: 
     let g = clamp(cloud_optics.z, 0.0, 0.98);
     let ambient_visibility = mix(0.15, 1.0, smoothstep(-0.12, 0.08, sun_direction.y));
     let cloud_scattering = min(cloud_optics.y, cloud_optics.x);
-    let multi_count = clamp(i32(cloud_sampling.z + 0.5), 0, 7);
+    let multi_count = clamp(i32(cloud_sampling.z + 0.5), 0, 3);
     var view_optical_depth = 0.0;
 
     for (var index = 0; index < CLOUD_MAX_VIEW_STEPS; index = index + 1) {
-        if distance >= exit || transmittance < 0.05 {
+        if index >= sample_count || distance >= exit || transmittance < 0.05 {
             break;
         }
         let position = origin + direction * distance;
@@ -307,7 +382,7 @@ fn cloud_ray(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32, pixel: 
             var order_scattering = 1.0;
             var order_g = g;
             var order_g2 = 0.5;
-            for (var order = 0; order < 8; order = order + 1) {
+            for (var order = 0; order < 4; order = order + 1) {
                 if order > multi_count {
                     break;
                 }
@@ -317,6 +392,14 @@ fn cloud_ray(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32, pixel: 
                 let order_light = lighting.w * sun_visibility * cloud_scattering * order_scattering * phase
                     * sun_transmittance * view_transmittance;
                 color += sun_tint * order_light * density * step_length;
+                if order == 0 {
+                    // A restrained forward-scattering lift on low-density
+                    // samples creates a sun-facing silver lining at cloud edges.
+                    let rim = pow(mu, 32.0) * (1.0 - smoothstep(0.1, 1.0, density));
+                    let rim_light = lighting.w * sun_visibility * cloud_scattering
+                        * sun_transmittance * view_transmittance * density * step_length;
+                    color += mix(sun_tint, vec3<f32>(1.0), 0.4) * rim_light * rim * 0.045;
+                }
                 order_extinction *= 0.5;
                 order_scattering *= 0.5;
                 order_g *= 0.5;
@@ -344,8 +427,6 @@ fn cloud_ray(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32, pixel: 
         ambient_color,
         fog_blend,
     );
-    // Fog now fades cloud contrast toward the sky. At zero fog this keeps the
-    // lit cloud color intact; the fragment stage replaces the background here.
     return vec4<f32>(cloud_color, 1.0);
 }
 
@@ -355,7 +436,11 @@ fn fragment(mesh: SkyVertexOutput) -> @location(0) vec4<f32> {
     // Derivatives are evaluated before entering the divergent ray-march loop;
     // implicit texture derivatives are unreliable inside that loop.
     let angular_footprint = max(length(dpdx(ray)), length(dpdy(ray)));
-    let origin = camera_position.xyz * 0.001 + vec3<f32>(0.0, EARTH_RADIUS_KM, 0.0);
+    let origin = vec3<f32>(
+        camera_position.x * 0.001,
+        EARTH_RADIUS_KM + (camera_position.y * 0.001 + WORLD_VERTICAL_OFFSET_KM),
+        camera_position.z * 0.001,
+    );
     let sun_direction = normalize(lighting.xyz);
     let sun_tint = sunlight_tint(sun_direction);
     let sun_visibility = sunlight_visibility(sun_direction);

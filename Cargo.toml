@@ -7,7 +7,7 @@ edition = "2024"
 bevy = { version = "0.19.1", features = ["jpeg", "file_watcher"] }
 
 [profile.dev]
-opt-level = 1
+opt-level = 3
 
 [profile.dev.package."*"]
 opt-level = 3
