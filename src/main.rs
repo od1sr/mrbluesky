@@ -32,7 +32,9 @@ use bevy::{
         slider_self_update,
     },
     window::{CursorGrabMode, CursorOptions, PrimaryWindow},
+    winit::{UpdateMode, WinitSettings},
 };
+use std::time::Duration;
 
 const SKY_SHADER: &str = "shaders/sky.wgsl";
 const GOD_RAYS_SHADER: &str = "shaders/god_rays.wgsl";
@@ -841,6 +843,8 @@ struct WeatherMapPreview;
 #[derive(Resource, Default)]
 struct PauseState {
     paused: bool,
+    resume_focused_mode: Option<UpdateMode>,
+    resume_unfocused_mode: Option<UpdateMode>,
 }
 
 #[derive(Component)]
@@ -850,9 +854,24 @@ fn toggle_game_pause(
     keys: Res<ButtonInput<KeyCode>>,
     mut pause: ResMut<PauseState>,
     mut overlay: Single<&mut Visibility, With<PauseOverlay>>,
+    mut winit_settings: ResMut<WinitSettings>,
 ) {
     if keys.just_pressed(KeyCode::KeyP) {
         pause.paused = !pause.paused;
+        if pause.paused {
+            pause.resume_focused_mode = Some(winit_settings.focused_mode);
+            pause.resume_unfocused_mode = Some(winit_settings.unfocused_mode);
+            let idle_mode = UpdateMode::reactive(Duration::MAX);
+            winit_settings.focused_mode = idle_mode;
+            winit_settings.unfocused_mode = idle_mode;
+        } else {
+            if let Some(mode) = pause.resume_focused_mode.take() {
+                winit_settings.focused_mode = mode;
+            }
+            if let Some(mode) = pause.resume_unfocused_mode.take() {
+                winit_settings.unfocused_mode = mode;
+            }
+        }
         **overlay = if pause.paused {
             Visibility::Visible
         } else {

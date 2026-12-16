@@ -52,7 +52,7 @@ fn ray_sphere_far(origin: vec3<f32>, direction: vec3<f32>, radius: f32) -> f32 {
     if discriminant < 0.0 {
         return -1.0;
     }
-    return -b + sqrt(discriminant);
+    return (-b + sqrt(discriminant));
 }
 
 fn ray_sphere_near(origin: vec3<f32>, direction: vec3<f32>, radius: f32) -> f32 {
@@ -62,7 +62,7 @@ fn ray_sphere_near(origin: vec3<f32>, direction: vec3<f32>, radius: f32) -> f32 
     if discriminant < 0.0 {
         return -1.0;
     }
-    return -b - sqrt(discriminant);
+    return (-b - sqrt(discriminant));
 }
 
 fn cirrus_density(position_km: vec3<f32>, time: f32, footprint_km: f32) -> f32 {
@@ -139,6 +139,7 @@ fn cloud_density(position_km: vec3<f32>, time: f32, footprint_km: f32) -> f32 {
         weather_uv,
         0.0,
     );
+
     let size_scale = max(sky.params.y / 19.0, 0.1);
     let noise_position = advected;
     // The low volume is 128^3 and repeats every 48 km; the detail volume is
@@ -151,6 +152,7 @@ fn cloud_density(position_km: vec3<f32>, time: f32, footprint_km: f32) -> f32 {
         noise_position / (48.0 * size_scale),
         low_noise_lod,
     );
+
     // Let weather regions lift and deepen the layer, then break up its lower
     // edge with low-frequency 3D noise so the cloud field does not read as a
     // single spherical sheet.
@@ -170,8 +172,8 @@ fn cloud_density(position_km: vec3<f32>, time: f32, footprint_km: f32) -> f32 {
         return cirrus;
     }
 
-    let shape_bottom = clamp(remap(height, 0.0, 0.07, 0.0, 1.0), 0.0, 1.0);
-    let shape_top = 1.0 - smoothstep(weather.b * 0.2, weather.b, height);
+    let shape_bottom = (clamp(remap(height, 0.0, 0.07, 0.0, 1.0), 0.0, 1.0));
+    let shape_top = (1.0 - smoothstep(weather.b * 0.2, weather.b, height));
     let shape_profile = shape_bottom * shape_top;
     let density_bottom = height * clamp(remap(height, 0.0, 0.15, 0.0, 1.0), 0.0, 1.0);
     let density_top = height * clamp(remap(height, 0.9, 1.0, 1.0, 0.0), 0.0, 1.0);
@@ -183,9 +185,10 @@ fn cloud_density(position_km: vec3<f32>, time: f32, footprint_km: f32) -> f32 {
         noise_position / (4.8 * size_scale),
         high_noise_lod,
     );
+    
     // R in the low-frequency volume is already Perlin-Worley; R in the
     // high-frequency volume is the Worley detail, matching the article's SNsample.
-    let high_frequency_weight = clamp(cloud.z, 0.0, 0.15);
+    let high_frequency_weight = clamp(cloud.z, 0.0, 0.99);
     let noise_sample = low.r * (1.0 - high_frequency_weight) + high.r * high_frequency_weight;
 
     let weather_coverage = max(weather.r, clamp(cloud.y - 0.5, 0.0, 1.0) * weather.g * 2.0);
@@ -316,7 +319,14 @@ fn atmosphere_color(origin: vec3<f32>, direction: vec3<f32>, sun_direction: vec3
     return accumulated * atmosphere.x;
 }
 
-fn cloud_ray(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32, pixel: vec2<f32>, angular_footprint: f32, ambient_color: vec3<f32>) -> vec4<f32> {
+fn cloud_ray(
+    origin: vec3<f32>, 
+    direction: vec3<f32>, 
+    max_distance: f32, 
+    pixel: vec2<f32>, 
+    angular_footprint: f32, 
+    ambient_color: vec3<f32>
+) -> vec4<f32> {
     // The terrain is a finite local patch, while the cloud shell is spherical
     // and effectively endless. Do not let the shell show through below the
     // local horizon where the terrain mesh no longer fills the view.
@@ -374,7 +384,7 @@ fn cloud_ray(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32, pixel: 
         // include the distance travelled between ray-march samples.
         let footprint_km = max(step_length, distance * angular_footprint);
         let density = cloud_density(position, time, footprint_km);
-        if density > 0.0001 {
+        if density > 0.001 {
             let sun_density = cloud_direct_density(position, sun_direction, time, footprint_km);
             let delta_tau = cloud_optics.x * density * step_length;
             let sample_alpha = 1.0 - exp(-delta_tau);
@@ -433,6 +443,7 @@ fn cloud_ray(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32, pixel: 
 @fragment
 fn fragment(mesh: SkyVertexOutput) -> @location(0) vec4<f32> {
     let ray = normalize(mesh.world_position.xyz - camera_position.xyz);
+
     // Derivatives are evaluated before entering the divergent ray-march loop;
     // implicit texture derivatives are unreliable inside that loop.
     let angular_footprint = max(length(dpdx(ray)), length(dpdy(ray)));
